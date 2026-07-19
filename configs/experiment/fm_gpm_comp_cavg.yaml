@@ -1,0 +1,17 @@
+# @package _global_
+# Coords-compression study: fourier_avg coords (patch-average coordinate only),
+# coords_dim=256, patch_size=4, dim=512, 50 epochs.
+defaults:
+  - fm_gpm
+  - override /model: motif_12b_d512_cavg
+  - override /lr_scheduler: cosine_warmup_50epochs
+
+wandb:
+  name: fm_gpm_comp_cavg
+  group: fm_gpm_compression
+
+lightning_module:
+  patch_size: 4
+
+dataloader:
+  batch_size: 2

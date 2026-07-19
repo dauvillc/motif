@@ -38,6 +38,36 @@ python scripts/train.py experiment=fm_PI model=motif_12b_d512 setup=jz_8xh100 pa
   dataloader.batch_size=2 wandb.name=fm_PI
 ```
 
+## Compression study (`fm_gpm_comp_*`, 50 epochs, 1 node × 4 H100)
+
+Supervised GPM reconstruction (`fm_gpm`) shortened to 50 epochs (`cosine_warmup_50epochs`),
+varying input compression: patch size (4/8), values embedding dim (`model.dim` 512/256), and
+anchor-points cross-source attention vs the standard backbone. Model, `patch_size`,
+`dataloader.batch_size=2` (effective batch 2 × 4 GPUs = 8) and W&B name/group
+(`fm_gpm_compression`) are baked into each experiment config; `paths=jz` is implied by the setup.
+
+```bash
+python scripts/train.py experiment=fm_gpm_comp_p4_d512 setup=jz_4xh100
+python scripts/train.py experiment=fm_gpm_comp_p4_d256 setup=jz_4xh100
+python scripts/train.py experiment=fm_gpm_comp_p8_d512 setup=jz_4xh100
+python scripts/train.py experiment=fm_gpm_comp_p8_d256 setup=jz_4xh100
+python scripts/train.py experiment=fm_gpm_comp_p4_d512_anchor setup=jz_4xh100
+```
+
+### Coordinates compression (`fm_gpm_comp_c*`)
+
+Same recipe, values embedding fixed at patch 4 / dim 512; varies the coords pathway:
+`coords_dim` 256 (baseline `fm_gpm_comp_p4_d512`) / 128 / 64 / 32, plus `fourier_avg`
+coords encoding (Fourier features of the patch-average coordinate only, coords_dim 256).
+
+```bash
+python scripts/train.py experiment=fm_gpm_comp_p4_d512 setup=jz_4xh100  # baseline
+python scripts/train.py experiment=fm_gpm_comp_c128 setup=jz_4xh100
+python scripts/train.py experiment=fm_gpm_comp_c64 setup=jz_4xh100
+python scripts/train.py experiment=fm_gpm_comp_c32 setup=jz_4xh100
+python scripts/train.py experiment=fm_gpm_comp_cavg setup=jz_4xh100
+```
+
 # Make predictions
 
 > Legacy examples below use old experiment runs and `configs/inference_cfg/` presets. Replace `run_id` and `inference_cfg` once new runs are trained with the `fm_ssl_*` / `fm_sup_*` experiments.

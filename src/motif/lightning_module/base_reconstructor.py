@@ -88,9 +88,10 @@ class MultisourceAbstractReconstructor(MultisourceAbstractModule, ABC):
                 If None, defaults to dim.
             coords_encoding_method (str): Method to encode the coordinates, either:
                 - "fourier": Use Fourier features to embed the coordinates.
+                - "fourier_avg": Fourier features of the patch-average coordinate only.
                 - "avg_pool": Use average pooling to embed the coordinates.
             coords_dim (int, optional): Dimension of the coordinate embedding if
-                using fourier encoding.
+                using fourier or fourier_avg encoding.
             loss_max_distance_from_center (int or None): If specified, only pixels within this
                 distance from the center of the storm (in km) will be considered
                 in the loss computation.

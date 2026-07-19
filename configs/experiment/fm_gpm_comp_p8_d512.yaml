@@ -1,0 +1,16 @@
+# @package _global_
+# Compression study: standard backbone, patch_size=8, dim=512, 50 epochs.
+defaults:
+  - fm_gpm
+  - override /model: motif_12b_d512
+  - override /lr_scheduler: cosine_warmup_50epochs
+
+wandb:
+  name: fm_gpm_comp_p8_d512
+  group: fm_gpm_compression
+
+lightning_module:
+  patch_size: 8
+
+dataloader:
+  batch_size: 2

@@ -242,11 +242,13 @@ class SourcetypeEmbedding2d(nn.Module):
             coords_encoding_method: Method to encode the spatio-temporal coordinates.
                 Options:
                     - "fourier": Use Fourier features as in the original DiT.
+                    - "fourier_avg": Fourier features of the patch-average coordinate
+                        only, projected to coords_dim (same output contract as "fourier").
                     - "avg_pool": Use average pooling to embed the coordinates.
             coords_fourier_dim (int, optional): Dimension of the Fourier features
-                if coords_encoding_method is "fourier".
+                if coords_encoding_method is "fourier" or "fourier_avg".
             coords_dim (int, optional): Dimension of the coordinate embedding if
-                coords_encoding_method is "fourier".
+                coords_encoding_method is "fourier" or "fourier_avg".
         """
         super().__init__()
 
@@ -271,8 +273,22 @@ class SourcetypeEmbedding2d(nn.Module):
             self.coords_embedding = ConvPatchEmbedding2d(
                 coords_fourier_dim * 3, patch_size, coords_dim, norm=True
             )
-        else:
+        elif coords_encoding_method == "fourier_avg":
+            if coords_dim is None:
+                raise ValueError("coords_dim must be specified if using fourier_avg encoding.")
+            self.coords_avg_pool = AvgPoolCoordinateEmbedding(patch_size)
+            self.coords_fourier_embedder = SpatioTemporalFourierCoordinateEmbedding(
+                coords_fourier_dim
+            )
+            # Patch size 1: the coords are already pooled to the token grid, so this
+            # is a per-token linear projection of the Fourier features.
+            self.coords_embedding = ConvPatchEmbedding2d(
+                coords_fourier_dim * 3, 1, coords_dim, norm=True
+            )
+        elif coords_encoding_method == "avg_pool":
             self.coords_embedding = AvgPoolCoordinateEmbedding(patch_size)
+        else:
+            raise ValueError(f"Unknown coords_encoding_method: {coords_encoding_method}")
 
         # Conditioning embedding layers
         # - spatial conditioning
@@ -321,7 +337,7 @@ class SourcetypeEmbedding2d(nn.Module):
                 - embedding: (B, h, w, dim) tensor
                 - coords: (B, h, w, coords_dim) tensor. The coords_dim is:
                     - 3 if using the AvgPoolCoordinateEmbedding (lat, lon, time).
-                    - dim if using fourier features.
+                    - dim if using fourier or fourier_avg features.
                 - conditioning: (B, h, w, cond_dim) tensor or None.
         """
 
@@ -344,6 +360,13 @@ class SourcetypeEmbedding2d(nn.Module):
             fourier_coords = self.coords_fourier_embedder(coords, dt)  # (B, 3*F, H, W)
             with torch.backends.cudnn.flags(enabled=self.values_patch_size <= 4):
                 embedded_coords = self.coords_embedding(fourier_coords)  # (B, h, w, dim)
+        elif self.coords_encoding_method == "fourier_avg":
+            # Pool coords to the token grid, then Fourier-embed the patch-average
+            # coordinate. The pooling layer appends the time channel, which the Fourier
+            # embedder re-adds itself, so it is dropped here.
+            pooled = self.coords_avg_pool(coords, dt)[..., :2].permute(0, 3, 1, 2)  # (B, 2, h, w)
+            fourier_coords = self.coords_fourier_embedder(pooled, dt)  # (B, 3*F, h, w)
+            embedded_coords = self.coords_embedding(fourier_coords)  # (B, h, w, dim)
         else:
             embedded_coords = self.coords_embedding(coords, dt)  # (B, h, w, 3)
 

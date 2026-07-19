@@ -1,0 +1,16 @@
+# @package _global_
+# Coords-compression study: fourier coords, coords_dim=128, patch_size=4, dim=512, 50 epochs.
+defaults:
+  - fm_gpm
+  - override /model: motif_12b_d512_c128
+  - override /lr_scheduler: cosine_warmup_50epochs
+
+wandb:
+  name: fm_gpm_comp_c128
+  group: fm_gpm_compression
+
+lightning_module:
+  patch_size: 4
+
+dataloader:
+  batch_size: 2

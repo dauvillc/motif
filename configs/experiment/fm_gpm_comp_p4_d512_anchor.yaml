@@ -1,0 +1,16 @@
+# @package _global_
+# Compression study: anchor-points cross-source attention, patch_size=4, dim=512, 50 epochs.
+defaults:
+  - fm_gpm
+  - override /model: motif_12b_d512_anchor
+  - override /lr_scheduler: cosine_warmup_50epochs
+
+wandb:
+  name: fm_gpm_comp_p4_d512_anchor
+  group: fm_gpm_compression
+
+lightning_module:
+  patch_size: 4
+
+dataloader:
+  batch_size: 2
