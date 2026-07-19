@@ -127,19 +127,22 @@ Use the table only when you truly need a hardcoded path.
 
 ## Environment activation
 
-motif does **not** use raw `module load` on JZ. The SLURM `slurm_setup` blocks source the user's
-profile and call a shell function that loads modules + activates the env:
+The SLURM `slurm_setup` blocks source the user's profile and call an **alias** (defined in
+`~/.bash_aliases`) that loads the modules:
 
-| Function | Use for |
-|---|---|
-| `h100` | H100 GPU work (training on `jz_*h100`) |
-| `v100` | V100 GPU work **and** CPU / preprocessing / eval work (the CPU configs reuse `v100`) |
+| Alias | Definition | Use for |
+|---|---|---|
+| `h100` | `module purge; module load arch/h100; module load pytorch-gpu/py3/2.8.0` | H100 GPU work (training on `jz_*h100`) |
+| `v100` | `module purge; module load pytorch-gpu/py3/2.8.0` | V100 GPU work **and** CPU / preprocessing / eval work (the CPU configs reuse `v100`) |
 
-So for any ad-hoc login-node command that needs the Python env:
+The aliases work inside `slurm_setup` sbatch scripts, but **do not expand in non-interactive SSH
+payloads** (`ssh jz "bash -l -c '… && h100 && …'"` fails with `h100: command not found`). For any
+ad-hoc SSH command that needs the Python env, inline the module loads:
 ```bash
-ssh jz "bash -l -c 'source ~/.bash_profile && h100 && <command>'"   # H100 env
-ssh jz "bash -l -c 'source ~/.bash_profile && v100 && <command>'"   # V100 / CPU / preproc env
+ssh jz "bash -l -c 'module purge && module load arch/h100 && module load pytorch-gpu/py3/2.8.0 && <command>'"   # H100 env
+ssh jz "bash -l -c 'module purge && module load pytorch-gpu/py3/2.8.0 && <command>'"                            # V100 / CPU / preproc env
 ```
+(`bash -l` already sources `~/.bash_profile`, which sets `PYTHONPATH`, `WANDB_MODE=offline`, etc.)
 
 **Internet access on compute nodes:** only the **`prepost`** partition (`setup=jz_cpu_prepost`,
 `jz_cpu_visu`) has outbound internet. Regular CPU and GPU compute nodes have none. The login node has
@@ -154,35 +157,35 @@ Run `syncmotif` from the local project root (`~/inria/motif`).
 
 ### Step 2 — Submit (submitit)
 Submission is a plain `python scripts/*.py setup=jz_* ...` — submitit reads `setup` and submits the
-SLURM job itself. `paths=jz` is pulled in by the setup config (rule 6). Use `h100` for H100, `v100`
-for V100/CPU.
+SLURM job itself. `paths=jz` is pulled in by the setup config (rule 6). Inline the `h100`/`v100`
+module loads (see Environment activation) — the aliases don't expand over SSH.
 
 ```bash
 # Training — H100, 2 nodes × 4 GPUs (default). See commands.md for experiment presets.
-ssh jz "bash -l -c 'cd \$WORK/motif && source ~/.bash_profile && h100 && \
+ssh jz "bash -l -c 'cd \$WORK/motif && module purge && module load arch/h100 && module load pytorch-gpu/py3/2.8.0 && \
   python scripts/train.py experiment=fm_PI model=motif_12b_d512 setup=jz_8xh100 \
   dataloader.batch_size=2 wandb.name=<name>'"
 
 # Training — H100 dev smoke test (1 GPU, 2 h, dev QoS)
-ssh jz "bash -l -c 'cd \$WORK/motif && source ~/.bash_profile && h100 && \
+ssh jz "bash -l -c 'cd \$WORK/motif && module purge && module load arch/h100 && module load pytorch-gpu/py3/2.8.0 && \
   python scripts/train.py experiment=fm_PI model=motif_12b_d512 setup=jz_h100_dev \
   dataloader.batch_size=2 wandb.name=debug'"
 
 # Predictions — V100
-ssh jz "bash -l -c 'cd \$WORK/motif && source ~/.bash_profile && v100 && \
+ssh jz "bash -l -c 'cd \$WORK/motif && module purge && module load pytorch-gpu/py3/2.8.0 && \
   python scripts/make_predictions.py run_id=<id> inference_cfg=<cfg> split=test \
   setup=jz_16xv100_2h +dataloader.batch_size=2'"
 
 # Evaluation — CPU (no internet)
-ssh jz "bash -l -c 'cd \$WORK/motif && source ~/.bash_profile && v100 && \
+ssh jz "bash -l -c 'cd \$WORK/motif && module purge && module load pytorch-gpu/py3/2.8.0 && \
   python scripts/eval.py models=<...> eval_class=<...> +eval_name=<name> setup=jz_cpu num_workers=39'"
 
 # Preprocessing — CPU (no internet)
-ssh jz "bash -l -c 'cd \$WORK/motif && source ~/.bash_profile && v100 && \
+ssh jz "bash -l -c 'cd \$WORK/motif && module purge && module load pytorch-gpu/py3/2.8.0 && \
   python preproc/tc_primed/prepare_pmw_concat.py paths=jz setup=jz_cpu'"
 
 # Data download — prepost (internet access)
-ssh jz "bash -l -c 'cd \$WORK/motif && source ~/.bash_profile && v100 && \
+ssh jz "bash -l -c 'cd \$WORK/motif && module purge && module load pytorch-gpu/py3/2.8.0 && \
   python preproc/<downloader>.py paths=jz setup=jz_cpu_prepost'"
 ```
 
@@ -277,7 +280,7 @@ local debug with `+wandb.mode=disabled`.
 Sync offline runs from the login node (has internet) — safe to run repeatedly; wandb's `.synced`
 marker skips already-synced folders:
 ```bash
-ssh jz "bash -l -c 'cd \$WORK/motif && source ~/.bash_profile && v100 && \
+ssh jz "bash -l -c 'cd \$WORK/motif && module purge && module load pytorch-gpu/py3/2.8.0 && \
   wandb sync \$SCRATCH/wandb/offline-run-*/'"
 ```
 (Confirm the exact offline-run location under `$SCRATCH` if it differs — `paths.wandb_logs` in
@@ -291,7 +294,7 @@ the job with `resume_run_id` set — **resume is automatic** across the walltime
 
 To manually resume a run (per [`CLAUDE.md`](../../../CLAUDE.md)), relaunch with `+resume_run_id`:
 ```bash
-ssh jz "bash -l -c 'cd \$WORK/motif && source ~/.bash_profile && h100 && \
+ssh jz "bash -l -c 'cd \$WORK/motif && module purge && module load arch/h100 && module load pytorch-gpu/py3/2.8.0 && \
   python scripts/train.py experiment=<name> model=motif_12b_d512 setup=jz_8xh100 \
   dataloader.batch_size=2 wandb.name=<name> +resume_run_id=<run_id>'"
 ```
