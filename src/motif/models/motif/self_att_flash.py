@@ -114,8 +114,9 @@ class SeparateWindowedAttention(nn.Module):
                 c_qk = self.c_qk_proj(coords)
             else:
                 # If using RoPE, keep the coords as (lat/lon/time).
-                # Duplicate the last dim to then into queries and keys.
-                c_qk = coords.repeat(1, 1, 1, 2)
+                # Interleave-duplicate each coordinate so that the subsequent
+                # "(D k)" split yields two identical (lat, lon, time) copies for q/k.
+                c_qk = coords.repeat_interleave(2, dim=-1)
             c_qk = rearrange(c_qk, "b h w (D k) -> b h w D k", k=2)
             c_q, c_k = c_qk.unbind(dim=-1)  # c_q, c_k shapes: (b, h, w, D_coord)
 
