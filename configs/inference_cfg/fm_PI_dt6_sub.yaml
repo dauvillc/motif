@@ -1,0 +1,38 @@
+# @package _global_
+# Fast-turnaround variant of `fm_PI_dt6` for the self-supervised PI experiment (`fm_PI`).
+# Same masking and time window as `fm_PI_dt6`, but the evaluation population is cut down
+# so a prediction run finishes in well under an hour on 16 V100s:
+#   - `min_ref_time_delta: 24` keeps at most one sample per storm per day (vs. 6 h), and
+#   - `limit_samples: 800` caps the count with a seeded random permutation (seed 42, so
+#     every rank draws the same subset).
+# `fm_PI_dt6` remains the config to use for a full-fidelity evaluation (6486 val samples).
+pred_name: PI_dt6_sub
+
+lightning_module:
+  cfg_scale: null
+  n_realizations_per_sample: 10
+  mask_only_sources: ['pmw']
+
+dataset:
+  val:
+    dt_min: -3
+    dt_max: 3
+    min_ref_time_delta: 24
+    limit_samples: 800
+    groups_availability:
+      # Two PMW obs, one of which is masked and reconstructed.
+      pmw:
+        sources: ['pmw']
+        availability: [2, 2]
+      # At least one infrared obs as context.
+      ir:
+        sources: ['infrared']
+        availability: [1, 1]
+    select_closest: false
+  test:
+    dt_min: ${dataset.val.dt_min}
+    dt_max: ${dataset.val.dt_max}
+    min_ref_time_delta: ${dataset.val.min_ref_time_delta}
+    limit_samples: ${dataset.val.limit_samples}
+    groups_availability: ${dataset.val.groups_availability}
+    select_closest: ${dataset.val.select_closest}
