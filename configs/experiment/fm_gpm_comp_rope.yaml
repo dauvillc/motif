@@ -1,0 +1,16 @@
+# @package _global_
+# Positional-encoding comparison: RoPE vs RPB. Standard backbone, patch_size=4, dim=512, 50 epochs.
+defaults:
+  - fm_gpm
+  - override /model: motif_12b_d512_rope
+  - override /lr_scheduler: cosine_warmup_50epochs
+
+wandb:
+  name: fm_gpm_comp_rope
+  group: fm_gpm_compression
+
+lightning_module:
+  patch_size: 4
+
+dataloader:
+  batch_size: 2

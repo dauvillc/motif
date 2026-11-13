@@ -84,6 +84,18 @@ python scripts/train.py experiment=fm_gpm_comp_perc_d512_l1024 setup=jz_4xh100
 python scripts/train.py experiment=fm_gpm_comp_perc_d256_l512 setup=jz_4xh100
 ```
 
+### Positional encoding: RoPE vs RPB (`fm_gpm_comp_rope`)
+
+Same recipe as the `fm_gpm_comp_p4_d512` baseline (standard backbone, patch 4, dim 512, 50
+epochs), but swaps relative positional bias for RoPE. RoPE rotates queries/keys by the raw
+`(lat, lon, time)` coordinates, so the model config (`motif_12b_d512_rope`) also switches
+`coords_encoding_method` from `fourier` to `avg_pool` (3 raw coord channels). Compare against the
+existing RPB baseline `smoi3gc8`.
+
+```bash
+python scripts/train.py experiment=fm_gpm_comp_rope setup=jz_4xh100
+```
+
 # Make predictions
 
 > Legacy examples below use old experiment runs and `configs/inference_cfg/` presets. Replace `run_id` and `inference_cfg` once new runs are trained with the `fm_ssl_*` / `fm_sup_*` experiments.
