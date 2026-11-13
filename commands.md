@@ -68,6 +68,22 @@ python scripts/train.py experiment=fm_gpm_comp_c32 setup=jz_4xh100
 python scripts/train.py experiment=fm_gpm_comp_cavg setup=jz_4xh100
 ```
 
+### Perceiver latent bottleneck (`fm_gpm_comp_perc_*`)
+
+Same recipe with the Perceiver backbone (`src/motif/models/perceiver/`): all source tokens are
+compressed into a latent sequence (encoder cross-attention → 12 DiT blocks → decoder
+cross-attention). Star sweep around (dim=512, n_latents=512): n_latents 128/256/512/1024 at
+dim=512, plus dim=256 at n_latents=512. Embedding dims match the `fm_gpm_comp_p*` cells
+(cond_dim/coords_dim 256).
+
+```bash
+python scripts/train.py experiment=fm_gpm_comp_perc_d512_l128 setup=jz_4xh100
+python scripts/train.py experiment=fm_gpm_comp_perc_d512_l256 setup=jz_4xh100
+python scripts/train.py experiment=fm_gpm_comp_perc_d512_l512 setup=jz_4xh100
+python scripts/train.py experiment=fm_gpm_comp_perc_d512_l1024 setup=jz_4xh100
+python scripts/train.py experiment=fm_gpm_comp_perc_d256_l512 setup=jz_4xh100
+```
+
 # Make predictions
 
 > Legacy examples below use old experiment runs and `configs/inference_cfg/` presets. Replace `run_id` and `inference_cfg` once new runs are trained with the `fm_ssl_*` / `fm_sup_*` experiments.

@@ -1,0 +1,20 @@
+# @package _global_
+# Perceiver bottleneck study: dim=512, n_latents=128, patch_size=4, 50 epochs.
+defaults:
+  - fm_gpm
+  - override /model: perceiver_12b_d512
+  - override /lr_scheduler: cosine_warmup_50epochs
+
+wandb:
+  name: fm_gpm_comp_perc_d512_l128
+  group: fm_gpm_compression
+
+lightning_module:
+  patch_size: 4
+
+model:
+  backbone:
+    n_latents: 128
+
+dataloader:
+  batch_size: 2
