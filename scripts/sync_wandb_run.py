@@ -1,93 +1,209 @@
-"""Sync every offline W&B segment of one training run into a single W&B run, and check it landed.
+"""Upload all offline W&B segments of one training run as a single W&B run, by replaying them.
 
 A training run that spans several SLURM jobs (submitit requeues) keeps one run ID, but each job
-writes its own offline directory, ``<wandb_dir>/offline-run-<YYYYMMDD_HHMMSS>-<run_id>``. Syncing
-those directories one after another without ``--append`` makes each one overwrite the previous
-history. This script syncs them in chronological order: the first with a plain ``wandb sync``,
-every later one with ``wandb sync --append``.
+writes its own offline directory, ``<wandb_dir>/offline-run-<YYYYMMDD_HHMMSS>-<run_id>``.
+``wandb sync --append`` cannot join them: each offline segment numbers W&B's row index
+(``_step``) from 0, so on the server a later segment overwrites the earlier one (tested on
+Jean-Zay with wandb 0.28.0). ``wandb sync`` can also fail silently and still mark a segment as
+synced. So this script does not use ``wandb sync``. It reads the segments' history rows and logs
+them into one ordinary online run (run it where there is internet, e.g. a Jean-Zay login node).
 
-``wandb sync`` can fail to upload and still print "done", exit 0 and write the
-``run-<id>.wandb.synced`` marker (seen with wandb 0.23.1 locally and on Jean-Zay). So this script
-ignores the markers and compares against the server instead, using ``trainer/global_step``
-(logged by Lightning's WandbLogger with every metric):
+Which rows are kept:
 
-- a segment is skipped only if the server already has its last step;
-- after each upload it waits until the server has that last step and still has the first step
-  of the earliest segment (an overwrite would drop it). Otherwise it stops with an error.
+- A segment that resumed from a checkpoint at global step ``s`` (``resume_global_step``, written
+  to the config by ``scripts/train.py``) redid the training from ``s`` on, so rows that earlier
+  segments logged at ``trainer/global_step >= s`` are dropped. Segments from before that key
+  existed fall back to their first logged step.
+- Rows of the newest segment at or beyond the latest checkpoint on disk may still be redone by a
+  later resume, so they are held back, unless training has finished (the newest segment logged
+  ``val_loss`` for the last epoch, ``trainer.max_epochs - 1``) or ``--finished`` is given.
 
-It can be re-run after each new segment.
+The kept rows only ever grow at the end, so the script can be re-run at any time. It checks that
+the run on the server holds exactly the start of the kept rows, sends the rest, and checks again
+that the server has them all. Anything else stops it with an error.
+
+Only history rows are replayed (losses, learning rates, epoch: all scalars), plus the config and
+each segment's console output (``console/<segment>.log``). System metrics are not.
 
 Usage:
     python scripts/sync_wandb_run.py <run_id> [--wandb-dir $SCRATCH/wandb]
-        [--entity E] [--project P] [--dry-run]
+        [--checkpoints-dir $SCRATCH/checkpoints] [--entity E] [--project P] [--finished] [--dry-run]
 """
 
 import argparse
 import json
 import os
-import subprocess
+import tempfile
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 
 STEP_KEY = "trainer/global_step"
+# W&B's own bookkeeping columns. They are recomputed by the replaying run, except _timestamp,
+# which is passed through so that the rows keep their original wall-clock time.
+DROP_KEYS = {"_step", "_runtime"}
 
 
-def read_segment(wandb_file: Path) -> dict:
-    """Return the entity/project and the trainer/global_step range stored in a .wandb file."""
+@dataclass
+class Segment:
+    path: Path
+    entity: str | None = None
+    project: str | None = None
+    name: str | None = None
+    group: str | None = None
+    tags: list = field(default_factory=list)
+    notes: str | None = None
+    config: dict = field(default_factory=dict)
+    rows: list = field(default_factory=list)
+    console: list = field(default_factory=list)  # raw stdout/stderr chunks, in order
+    truncated: bool = False  # the .wandb file ended mid-record (job still running or killed)
+
+    @property
+    def resume_step(self) -> int | None:
+        value = self.config.get("resume_global_step")
+        return int(value) if value is not None else None
+
+    @property
+    def first_step(self) -> int | None:
+        return next((r[STEP_KEY] for r in self.rows if STEP_KEY in r), None)
+
+
+def _set_nested(target: dict, keys: list, value) -> None:
+    for key in keys[:-1]:
+        target = target.setdefault(key, {})
+    target[keys[-1]] = value
+
+
+def _apply_config(target: dict, config_record) -> None:
+    for item in config_record.update:
+        keys = [item.key] if item.key else list(item.nested_key)
+        if keys and keys[0] != "_wandb":
+            _set_nested(target, keys, json.loads(item.value_json))
+    for item in config_record.remove:
+        keys = [item.key] if item.key else list(item.nested_key)
+        if keys and keys[0] in target and len(keys) == 1:
+            del target[keys[0]]
+
+
+def read_segment(seg_dir: Path, run_id: str) -> Segment:
     from wandb.proto import wandb_internal_pb2 as pb
     from wandb.sdk.internal import datastore
 
+    seg = Segment(path=seg_dir)
     ds = datastore.DataStore()
-    ds.open_for_scan(str(wandb_file))
-    info: dict = {"entity": None, "project": None, "min": None, "max": None, "rows": 0}
-    while (data := ds.scan_data()) is not None:
+    ds.open_for_scan(str(seg_dir / f"run-{run_id}.wandb"))
+    while True:
+        try:
+            data = ds.scan_data()
+        except Exception:  # partial last record: the job is still writing, or was killed
+            seg.truncated = True
+            break
+        if data is None:
+            break
         rec = pb.Record()
         rec.ParseFromString(data)
         kind = rec.WhichOneof("record_type")
         if kind == "run":
-            info["entity"] = rec.run.entity or info["entity"]
-            info["project"] = rec.run.project or info["project"]
+            run = rec.run
+            seg.entity = run.entity or seg.entity
+            seg.project = run.project or seg.project
+            seg.name = run.display_name or seg.name
+            seg.group = run.run_group or seg.group
+            seg.tags = list(run.tags) or seg.tags
+            seg.notes = run.notes or seg.notes
+            _apply_config(seg.config, run.config)
+        elif kind == "config":
+            _apply_config(seg.config, rec.config)
         elif kind == "history":
+            row = {}
             for item in rec.history.item:
                 key = item.key or "/".join(item.nested_key)
-                if key == STEP_KEY:
-                    step = json.loads(item.value_json)
-                    info["rows"] += 1
-                    info["min"] = step if info["min"] is None else min(info["min"], step)
-                    info["max"] = step if info["max"] is None else max(info["max"], step)
-    return info
+                if key not in DROP_KEYS:
+                    row[key] = json.loads(item.value_json)
+            if row:
+                seg.rows.append(row)
+        elif kind == "output_raw":
+            seg.console.append(rec.output_raw.line)
+    return seg
 
 
-def server_steps(api, path: str) -> tuple[int, int, int] | None:
-    """(min, max, row count) of trainer/global_step on the server, or None if no such run."""
+def _with_effective_steps(rows: list) -> list:
+    """Pair each row with the last trainer/global_step seen so far in its segment (-1 before)."""
+    out, last = [], -1
+    for row in rows:
+        last = row.get(STEP_KEY, last)
+        out.append((last, row))
+    return out
+
+
+def latest_checkpoint_step(ckpt_dir: Path) -> int | None:
+    import re
+
+    steps = [
+        int(m.group(1)) for f in ckpt_dir.glob("*.ckpt") if (m := re.search(r"-step=(\d+)", f.stem))
+    ]
+    return max(steps) if steps else None
+
+
+def build_rows(segments: list, watermark: int | None, finished: bool) -> list:
+    """The final history: overlaps resolved, provisional rows of the newest segment held back."""
+    kept: list = []  # (effective step, row)
+    with_rows = [s for s in segments if s.rows]
+    for i, seg in enumerate(with_rows):
+        if i > 0:
+            restart = seg.resume_step if seg.resume_step is not None else seg.first_step
+            if restart is not None:
+                kept = [(e, r) for e, r in kept if e < restart]
+        kept += _with_effective_steps(seg.rows)
+    if not finished:
+        if watermark is None:
+            raise SystemExit(
+                "No checkpoint found to tell which rows of the newest segment are final; "
+                "pass --checkpoints-dir, or --finished if training is over."
+            )
+        kept = [(e, r) for e, r in kept if e < watermark]
+    return [r for _, r in kept]
+
+
+def training_finished(segments: list) -> bool:
+    last = next((s for s in reversed(segments) if s.rows), None)
+    if last is None:
+        return False
+    max_epochs = last.config.get("trainer", {}).get("max_epochs")
+    if max_epochs is None:
+        return False
+    return any(
+        "val_loss" in r and r.get("epoch") is not None and int(r["epoch"]) >= int(max_epochs) - 1
+        for r in last.rows
+    )
+
+
+def server_history(api, path: str) -> list | None:
+    """trainer/global_step of every row on the server, in order, or None if no such run."""
     import wandb
 
     try:
         run = api.run(path)
     except (wandb.errors.CommError, ValueError):
         return None
-    steps = [
-        row[STEP_KEY]
-        for row in run.scan_history(keys=[STEP_KEY], page_size=10_000)
-        if row.get(STEP_KEY) is not None
-    ]
-    if not steps:
-        return (-1, -1, 0)
-    return (int(min(steps)), int(max(steps)), len(steps))
+    return [row.get(STEP_KEY) for row in run.scan_history(page_size=10_000)]
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("run_id")
+    scratch = Path(os.environ.get("SCRATCH", "."))
+    parser.add_argument("--wandb-dir", type=Path, default=scratch / "wandb")
     parser.add_argument(
-        "--wandb-dir",
+        "--checkpoints-dir",
         type=Path,
-        default=Path(os.environ.get("SCRATCH", ".")) / "wandb",
-        help="Directory holding the offline-run-* directories (default: $SCRATCH/wandb).",
+        default=scratch / "checkpoints",
+        help="Holds <run_id>/*.ckpt; the latest one marks the newest segment's final rows.",
     )
     parser.add_argument("--entity", help="Default: from the offline run, else the API default.")
     parser.add_argument("--project", help="Default: from the offline run.")
-    parser.add_argument("--timeout", type=int, default=300, help="Seconds to wait per upload.")
+    parser.add_argument("--finished", action="store_true", help="Training is over: send all rows.")
+    parser.add_argument("--timeout", type=int, default=300, help="Seconds to wait for the server.")
     parser.add_argument("--dry-run", action="store_true", help="Print the plan only.")
     args = parser.parse_args()
 
@@ -104,65 +220,90 @@ def main() -> None:
 
     # The timestamp prefix sorts chronologically. Match the exact ID, so that "abc" does not
     # pick up the segments of a legacy "abc-1" run.
-    segments = sorted(
+    seg_dirs = sorted(
         d
         for d in args.wandb_dir.glob(f"offline-run-*-{args.run_id}")
         if d.is_dir() and d.name.split("-", 3)[-1] == args.run_id
     )
-    if not segments:
+    if not seg_dirs:
         raise SystemExit(f"No offline-run-*-{args.run_id} directory in {args.wandb_dir}")
-    infos = [read_segment(seg / f"run-{args.run_id}.wandb") for seg in segments]
+    segments = [read_segment(d, args.run_id) for d in seg_dirs]
 
     api = wandb.Api()
-    entity = args.entity or next((i["entity"] for i in infos if i["entity"]), None)
+    entity = args.entity or next((s.entity for s in segments if s.entity), None)
     entity = entity or api.default_entity
-    project = args.project or next((i["project"] for i in infos if i["project"]), None)
+    project = args.project or next((s.project for s in segments if s.project), None)
     if project is None:
         raise SystemExit("No project in the offline runs; pass --project.")
     path = f"{entity}/{project}/{args.run_id}"
-    first_step = next((i["min"] for i in infos if i["min"] is not None), None)
-    print(f"Run {path}: {len(segments)} local segment(s)")
 
-    planned = False  # dry run: an earlier segment would have created the run
-    for seg, info in zip(segments, infos):
-        label = f"{seg.name} (steps {info['min']}..{info['max']}, {info['rows']} rows)"
-        if info["max"] is None:
-            print(f"skip, no {STEP_KEY} logged: {label}")
-            continue
-        server = server_steps(api, path)
-        if server is not None and server[1] >= info["max"]:
-            print(f"skip, already on the server (up to step {server[1]}): {label}")
-            continue
-        cmd = ["wandb", "sync", "-e", entity, "-p", project]
-        cmd += (["--append"] if server is not None or planned else []) + [str(seg)]
-        print(f"upload: {label}\n  {' '.join(cmd)}")
-        if args.dry_run:
-            planned = True
-            continue
-        # A stale marker from a failed upload must not make wandb skip the directory.
-        (seg / f"run-{args.run_id}.wandb.synced").unlink(missing_ok=True)
-        subprocess.run(cmd, check=True)
+    finished = args.finished or training_finished(segments)
+    watermark = latest_checkpoint_step(args.checkpoints_dir / args.run_id)
+    print(f"Run {path}: {len(segments)} segment(s)")
+    for seg in segments:
+        steps = [r[STEP_KEY] for r in seg.rows if STEP_KEY in r]
+        span = f"steps {min(steps)}..{max(steps)}" if steps else "no steps"
+        print(
+            f"  {seg.path.name}: {len(seg.rows)} rows, {span}, "
+            f"resume_global_step={seg.resume_step}" + (" (file truncated)" if seg.truncated else "")
+        )
+    print(f"  training finished: {finished}; latest checkpoint step: {watermark}")
 
-        deadline = time.monotonic() + args.timeout
-        while True:
-            server = server_steps(api, path)
-            if server is not None and server[1] >= info["max"]:
-                break
-            if time.monotonic() > deadline:
-                (seg / f"run-{args.run_id}.wandb.synced").unlink(missing_ok=True)
-                raise SystemExit(
-                    f"UPLOAD FAILED for {seg.name}: wandb sync returned, but after "
-                    f"{args.timeout}s the server has "
-                    f"{'no such run' if server is None else f'steps up to {server[1]}'}"
-                    f" instead of step {info['max']}. Removed the .synced marker."
-                )
-            time.sleep(10)
-        if first_step is not None and server[0] > first_step:
-            raise SystemExit(
-                f"OVERWRITE for {seg.name}: the server's history now starts at step {server[0]}, "
-                f"but the first segment starts at {first_step}."
-            )
-        print(f"  ok: server has steps {server[0]}..{server[1]} ({server[2]} rows)")
+    rows = build_rows(segments, watermark, finished)
+    server = server_history(api, path)
+    n_server = 0 if server is None else len(server)
+    expected_prefix = [r.get(STEP_KEY) for r in rows[:n_server]]
+    if server is not None and server != expected_prefix:
+        raise SystemExit(
+            f"The server run has {n_server} rows that are not the start of the {len(rows)} "
+            "replayed rows (was it synced another way?). Nothing sent."
+        )
+    to_send = rows[n_server:]
+    print(f"Final rows: {len(rows)}; on the server: {n_server}; to send: {len(to_send)}")
+    if args.dry_run or not to_send:
+        return
+
+    first = next(s for s in segments if s.rows)
+    config = {}
+    for seg in segments:  # later segments' updates (e.g. resume_global_step) win
+        config.update(seg.config)
+    settings = wandb.Settings(console="off", x_disable_stats=True)
+    run = wandb.init(
+        entity=entity,
+        project=project,
+        id=args.run_id,
+        resume="allow",
+        # Online even when WANDB_MODE=offline is exported (as on Jean-Zay for training).
+        mode="online",
+        name=first.name,
+        group=first.group,
+        tags=first.tags or None,
+        notes=first.notes,
+        config=config,
+        settings=settings,
+    )
+    # Same metric definitions as Lightning's WandbLogger.
+    run.define_metric(STEP_KEY)
+    run.define_metric("*", step_metric=STEP_KEY, step_sync=True)
+    for row in to_send:
+        run.log(row)
+    with tempfile.TemporaryDirectory() as tmp:
+        for seg in segments:  # offline runs keep the console in the .wandb file, not output.log
+            if seg.console:
+                dest = Path(tmp) / "console" / f"{seg.path.name}.log"
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text("".join(seg.console))
+                run.save(str(dest), base_path=tmp, policy="now")
+        run.finish()
+
+    deadline = time.monotonic() + args.timeout
+    want = [r.get(STEP_KEY) for r in rows]
+    while (server := server_history(api, path)) != want:
+        if time.monotonic() > deadline:
+            got = "no run" if server is None else f"{len(server)} rows"
+            raise SystemExit(f"UPLOAD NOT CONFIRMED: the server has {got}, expected {len(want)}.")
+        time.sleep(10)
+    print(f"ok: the server has all {len(want)} rows, in order.")
 
 
 if __name__ == "__main__":

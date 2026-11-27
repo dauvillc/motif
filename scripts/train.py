@@ -123,6 +123,15 @@ class TrainJob(submitit.helpers.Checkpointable):
             dir=cfg["paths"]["wandb_logs"],
             save_dir=cfg["paths"]["wandb_logs"],
         )
+        if resume_run_id and cfg["resume_mode"] == "resume":
+            # Record where this segment restarts. scripts/sync_wandb_run.py drops the rows that
+            # earlier segments logged from this step on (training that was redone here).
+            logger.log_hyperparams(
+                {
+                    "resume_global_step": int(ckpt["global_step"]),
+                    "resume_checkpoint": Path(checkpoint_path).name,
+                }
+            )
 
         print("Saving checkpoints to:", cfg["paths"]["checkpoints"])
         # Model checkpoint after every epoch if val_loss improves
