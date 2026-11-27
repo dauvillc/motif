@@ -1,8 +1,17 @@
 """Implements small utility functions for loading checkpoints."""
 
+import re
 from pathlib import Path
 
 import torch
+
+_STEP_RE = re.compile(r"-step=(\d+)")
+
+
+def _checkpoint_step(path: Path) -> int:
+    """Global step in a checkpoint filename ("...-step=<n>..."), or -1 if there is none."""
+    match = _STEP_RE.search(path.stem)
+    return int(match.group(1)) if match else -1
 
 
 def load_experiment_cfg_from_checkpoint(checkpoints_dir, run_id, best_or_latest="latest"):
@@ -29,8 +38,11 @@ def load_experiment_cfg_from_checkpoint(checkpoints_dir, run_id, best_or_latest=
             print("No best checkpoint found, loading latest instead.")
         else:
             checkpoint_files = best_checkpoint_files
-    # Load the latest checkpoint out of the filtered list.
-    checkpoint_files.sort(key=lambda x: x.stat().st_mtime)
+    # Load the latest checkpoint out of the filtered list: highest global step first, then
+    # modification time. mtime alone is not enough: Lustre stores it to the second, so files
+    # written in the same second (e.g. the "-best" and timed checkpoints at one epoch end) tie,
+    # and the tie was broken by glob order (a resume picked an older epoch on Jean-Zay).
+    checkpoint_files.sort(key=lambda x: (_checkpoint_step(x), x.stat().st_mtime))
     checkpoint_path = checkpoint_files[-1]
     print("Loading checkpoint:", checkpoint_path.stem, " from run ", run_id)
     # The checkpoint includes the whole configuration dict of the experiment, in
