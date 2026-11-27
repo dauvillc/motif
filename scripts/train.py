@@ -43,18 +43,16 @@ class TrainJob(submitit.helpers.Checkpointable):
                 run_id = get_random_code()
             else:
                 print("Resuming run: ", resume_run_id)
-                # Create the run's ID and retrieve its checkpoint path.
-                # Since resuming W&B offline runs is unstable, we won't use exactly the same run ID.
-                # Instead, we'll use run-n where n starts at 1 (first resume) and increments by 1
-                # for each subsequent resume.
-                # If we're loading a run but not resuming it, we'll also add a "-1" suffix.
-                split = resume_run_id.split("-")
-                if len(split) > 1 and split[-1].isdigit():
-                    # If the run ID ends with a number, increment it.
-                    run_id = "-".join(split[:-1]) + "-" + str(int(split[-1]) + 1)
-                else:
-                    # If the run ID does not end with a number, append "-1".
-                    run_id = resume_run_id + "-1"
+                # A resumed run keeps its run ID, so every requeued job writes to the same
+                # checkpoint directory and the same W&B run. Lightning restores the checkpoint
+                # callbacks' state from the checkpoint (the directory matches), so there is a
+                # single run-wide "-best" checkpoint.
+                # In offline mode each job still writes its own offline-run-*-<id> directory;
+                # sync them in order with scripts/sync_wandb_run.py, which uses
+                # `wandb sync --append` for every directory after the first.
+                # Runs from before this change carry "-N" suffixes (one per resume); resuming
+                # one of those continues under that suffixed ID.
+                run_id = resume_run_id
             _, checkpoint_path = load_experiment_cfg_from_checkpoint(
                 cfg["paths"]["checkpoints"], resume_run_id, best_or_latest="latest"
             )
@@ -121,6 +119,7 @@ class TrainJob(submitit.helpers.Checkpointable):
             log_model=False,
             config=cfg,
             id=run_id,
+            resume="allow",
             dir=cfg["paths"]["wandb_logs"],
             save_dir=cfg["paths"]["wandb_logs"],
         )
