@@ -179,14 +179,28 @@ def training_finished(segments: list) -> bool:
 
 
 def server_history(api, path: str) -> list | None:
-    """trainer/global_step of every row on the server, in order, or None if no such run."""
+    """trainer/global_step of every row on the server, in order, or None if no such run.
+
+    After a run has been resumed, wandb 0.28's ``scan_history`` returns the rows logged before
+    the resume twice (seen 2026-12-01 on Jean-Zay: 2,338 rows for a run whose
+    ``historyLineCount`` is 1,390; 0.23.1 returns 1,390). The rows are keyed by W&B's row index
+    ``_step``, so keep one per index, and stop if two copies of a row differ or an index is
+    missing.
+    """
     import wandb
 
     try:
         run = api.run(path)
     except (wandb.errors.CommError, ValueError):
         return None
-    return [row.get(STEP_KEY) for row in run.scan_history(page_size=10_000)]
+    by_index: dict = {}
+    for row in run.scan_history(page_size=10_000):
+        index, step = row["_step"], row.get(STEP_KEY)
+        if by_index.setdefault(index, step) != step:
+            raise SystemExit(f"The server returns two different rows for _step {index}.")
+    if sorted(by_index) != list(range(len(by_index))):
+        raise SystemExit("The server's row indices (_step) are not 0..n-1.")
+    return [by_index[i] for i in range(len(by_index))]
 
 
 def main() -> None:
