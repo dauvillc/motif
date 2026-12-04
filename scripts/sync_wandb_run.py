@@ -19,8 +19,9 @@ Which rows are kept:
   ``val_loss`` for the last epoch, ``trainer.max_epochs - 1``) or ``--finished`` is given.
 
 The kept rows only ever grow at the end, so the script can be re-run at any time. It checks that
-the run on the server holds exactly the start of the kept rows, sends the rest, and checks again
-that the server has them all. Anything else stops it with an error.
+the run on the server holds exactly the start of the kept rows (read without wandb's history
+cache, see ``server_history``), sends the rest, and checks again that the server has them all.
+Anything else stops it with an error.
 
 Only history rows are replayed (losses, learning rates, epoch: all scalars), plus the config and
 each segment's console output (``console/<segment>.log``). System metrics are not.
@@ -31,8 +32,10 @@ Usage:
 """
 
 import argparse
+import atexit
 import json
 import os
+import shutil
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -181,26 +184,37 @@ def training_finished(segments: list) -> bool:
 def server_history(api, path: str) -> list | None:
     """trainer/global_step of every row on the server, in order, or None if no such run.
 
-    After a run has been resumed, wandb 0.28's ``scan_history`` returns the rows logged before
-    the resume twice (seen 2026-12-01 on Jean-Zay: 2,338 rows for a run whose
-    ``historyLineCount`` is 1,390; 0.23.1 returns 1,390). The rows are keyed by W&B's row index
-    ``_step``, so keep one per index, and stop if two copies of a row differ or an index is
-    missing.
+    wandb 0.28 reads history by downloading parquet files into WANDB_CACHE_DIR (default
+    ``~/.cache/wandb``) and reusing them. With a full home directory the files are cut short, and
+    the reads silently repeat and skip rows (seen 2026-12-04 on Jean-Zay, home at 3.01 of 3 GiB:
+    3,040 or 1,635 rows for a run of 2,092). ``main`` therefore points WANDB_CACHE_DIR at a fresh
+    temporary directory, history is read with ``use_cache=False``, and the rows read must be
+    exactly the server's rows 0..n-1, where n comes from the server's own row counters.
     """
     import wandb
 
     try:
         run = api.run(path)
+        run.load(force=True)  # wandb.Api caches runs; re-read the counters
     except (wandb.errors.CommError, ValueError):
         return None
-    by_index: dict = {}
-    for row in run.scan_history(page_size=10_000):
-        index, step = row["_step"], row.get(STEP_KEY)
-        if by_index.setdefault(index, step) != step:
-            raise SystemExit(f"The server returns two different rows for _step {index}.")
-    if sorted(by_index) != list(range(len(by_index))):
-        raise SystemExit("The server's row indices (_step) are not 0..n-1.")
-    return [by_index[i] for i in range(len(by_index))]
+    n = run.lastHistoryStep + 1  # lastHistoryStep is -1 for an empty history
+    n_count = run._attrs.get("historyLineCount")
+    import inspect
+
+    no_cache = (
+        {"use_cache": False}
+        if "use_cache" in inspect.signature(run.scan_history).parameters
+        else {}
+    )
+    rows = list(run.scan_history(page_size=10_000, **no_cache))
+    indices = [row.get("_step") for row in rows]
+    if indices != list(range(n)) or (n_count is not None and int(n_count) != n):
+        raise SystemExit(
+            f"Unreliable read of the server's history: {len(rows)} rows read, the server counts "
+            f"{n} (historyLineCount {n_count}). Nothing sent; try again later."
+        )
+    return [row.get(STEP_KEY) for row in rows]
 
 
 def main() -> None:
@@ -220,6 +234,11 @@ def main() -> None:
     parser.add_argument("--timeout", type=int, default=300, help="Seconds to wait for the server.")
     parser.add_argument("--dry-run", action="store_true", help="Print the plan only.")
     args = parser.parse_args()
+
+    # A fresh history cache for this invocation only (see server_history), removed at exit.
+    cache_dir = tempfile.mkdtemp(prefix="wandb-cache-", dir=os.environ.get("SCRATCH"))
+    atexit.register(shutil.rmtree, cache_dir, ignore_errors=True)
+    os.environ["WANDB_CACHE_DIR"] = cache_dir
 
     import wandb
 
@@ -266,8 +285,7 @@ def main() -> None:
     rows = build_rows(segments, watermark, finished)
     server = server_history(api, path)
     n_server = 0 if server is None else len(server)
-    expected_prefix = [r.get(STEP_KEY) for r in rows[:n_server]]
-    if server is not None and server != expected_prefix:
+    if n_server > len(rows) or (server or []) != [r.get(STEP_KEY) for r in rows[:n_server]]:
         raise SystemExit(
             f"The server run has {n_server} rows that are not the start of the {len(rows)} "
             "replayed rows (was it synced another way?). Nothing sent."
