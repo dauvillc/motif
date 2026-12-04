@@ -28,7 +28,8 @@ each segment's console output (``console/<segment>.log``). System metrics are no
 
 Usage:
     python scripts/sync_wandb_run.py <run_id> [--wandb-dir $SCRATCH/wandb]
-        [--checkpoints-dir $SCRATCH/checkpoints] [--entity E] [--project P] [--finished] [--dry-run]
+        [--checkpoints-dir $SCRATCH/checkpoints] [--entity E] [--project P] [--wandb-id ID]
+        [--finished] [--dry-run]
 """
 
 import argparse
@@ -181,6 +182,10 @@ def training_finished(segments: list) -> bool:
     )
 
 
+class UnreliableRead(Exception):
+    """The server's history and its row counters disagree (e.g. still processing an upload)."""
+
+
 def server_history(api, path: str) -> list | None:
     """trainer/global_step of every row on the server, in order, or None if no such run.
 
@@ -210,9 +215,8 @@ def server_history(api, path: str) -> list | None:
     rows = list(run.scan_history(page_size=10_000, **no_cache))
     indices = [row.get("_step") for row in rows]
     if indices != list(range(n)) or (n_count is not None and int(n_count) != n):
-        raise SystemExit(
-            f"Unreliable read of the server's history: {len(rows)} rows read, the server counts "
-            f"{n} (historyLineCount {n_count}). Nothing sent; try again later."
+        raise UnreliableRead(
+            f"{len(rows)} rows read, the server counts {n} (historyLineCount {n_count})"
         )
     return [row.get(STEP_KEY) for row in rows]
 
@@ -233,6 +237,11 @@ def main() -> None:
     parser.add_argument("--finished", action="store_true", help="Training is over: send all rows.")
     parser.add_argument("--timeout", type=int, default=300, help="Seconds to wait for the server.")
     parser.add_argument("--dry-run", action="store_true", help="Print the plan only.")
+    parser.add_argument(
+        "--wandb-id",
+        help="Upload to this W&B run ID instead of run_id (e.g. when the W&B run under run_id "
+        "is damaged). Segments and checkpoints are still found by run_id.",
+    )
     args = parser.parse_args()
 
     # A fresh history cache for this invocation only (see server_history), removed at exit.
@@ -268,7 +277,8 @@ def main() -> None:
     project = args.project or next((s.project for s in segments if s.project), None)
     if project is None:
         raise SystemExit("No project in the offline runs; pass --project.")
-    path = f"{entity}/{project}/{args.run_id}"
+    wandb_id = args.wandb_id or args.run_id
+    path = f"{entity}/{project}/{wandb_id}"
 
     finished = args.finished or training_finished(segments)
     watermark = latest_checkpoint_step(args.checkpoints_dir / args.run_id)
@@ -283,7 +293,12 @@ def main() -> None:
     print(f"  training finished: {finished}; latest checkpoint step: {watermark}")
 
     rows = build_rows(segments, watermark, finished)
-    server = server_history(api, path)
+    try:
+        server = server_history(api, path)
+    except UnreliableRead as err:
+        raise SystemExit(
+            f"Unreliable read of the server's history ({err}). Nothing sent; try again later."
+        ) from None
     n_server = 0 if server is None else len(server)
     if n_server > len(rows) or (server or []) != [r.get(STEP_KEY) for r in rows[:n_server]]:
         raise SystemExit(
@@ -299,11 +314,13 @@ def main() -> None:
     config = {}
     for seg in segments:  # later segments' updates (e.g. resume_global_step) win
         config.update(seg.config)
+    if wandb_id != args.run_id:
+        config["training_run_id"] = args.run_id  # the ID of the checkpoints and offline runs
     settings = wandb.Settings(console="off", x_disable_stats=True)
     run = wandb.init(
         entity=entity,
         project=project,
-        id=args.run_id,
+        id=wandb_id,
         resume="allow",
         # Online even when WANDB_MODE=offline is exported (as on Jean-Zay for training).
         mode="online",
@@ -330,10 +347,19 @@ def main() -> None:
 
     deadline = time.monotonic() + args.timeout
     want = [r.get(STEP_KEY) for r in rows]
-    while (server := server_history(api, path)) != want:
-        if time.monotonic() > deadline:
+    while True:
+        try:
+            server = server_history(api, path)
             got = "no run" if server is None else f"{len(server)} rows"
-            raise SystemExit(f"UPLOAD NOT CONFIRMED: the server has {got}, expected {len(want)}.")
+        except UnreliableRead as err:  # the server may still be processing the upload
+            server, got = None, f"an inconsistent history ({err})"
+        if server == want:
+            break
+        if time.monotonic() > deadline:
+            raise SystemExit(
+                f"UPLOAD NOT CONFIRMED: the server has {got}, expected {len(want)}. "
+                "Re-run later to check (a dry run is enough)."
+            )
         time.sleep(10)
     print(f"ok: the server has all {len(want)} rows, in order.")
 
